@@ -11,6 +11,9 @@ __device__ void fill_with(T *buf, T value, const size_t numel) {
 extern "C" __global__ void fill_u8(uint8_t *buf, uint8_t value, const size_t numel) { fill_with(buf, value, numel); }
 extern "C" __global__ void fill_u32(uint32_t *buf, uint32_t value, const size_t numel) { fill_with(buf, value, numel); }
 extern "C" __global__ void fill_i64(int64_t *buf, int64_t value, const size_t numel) { fill_with(buf, value, numel); }
+extern "C" __global__ void fill_i32(int32_t *buf, int32_t value, const size_t numel) { fill_with(buf, value, numel); }
+extern "C" __global__ void fill_i16(int16_t *buf, int16_t value, const size_t numel) { fill_with(buf, value, numel); }
+extern "C" __global__ void fill_i8(int8_t *buf, int8_t value, const size_t numel) { fill_with(buf, value, numel); }
 extern "C" __global__ void fill_f32(float *buf, float value, const size_t numel) { fill_with(buf, value, numel); }
 extern "C" __global__ void fill_f64(double *buf, double value, const size_t numel) { fill_with(buf, value, numel); }
 
@@ -36,6 +39,9 @@ COPY2D_OP(double, copy2d_f64)
 COPY2D_OP(uint8_t, copy2d_u8)
 COPY2D_OP(uint32_t, copy2d_u32)
 COPY2D_OP(int64_t, copy2d_i64)
+COPY2D_OP(int32_t, copy2d_i32)
+COPY2D_OP(int16_t, copy2d_i16)
+COPY2D_OP(int8_t, copy2d_i8)
 
 #define CONST_SET_OP(TYPENAME, FN_NAME) \
 extern "C" __global__ void FN_NAME( \
@@ -65,6 +71,9 @@ CONST_SET_OP(double, const_set_f64)
 CONST_SET_OP(uint8_t, const_set_u8)
 CONST_SET_OP(uint32_t, const_set_u32)
 CONST_SET_OP(int64_t, const_set_i64)
+CONST_SET_OP(int32_t, const_set_i32)
+CONST_SET_OP(int16_t, const_set_i16)
+CONST_SET_OP(int8_t, const_set_i8)
 
 
 #if __CUDA_ARCH__ >= 530
