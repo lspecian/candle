@@ -303,6 +303,9 @@ __global__ void moe_gemm_gguf_prefill_kernel(
                 
                 mma_sync(c_frag, a_frag, b_frag, c_frag);
             }
+            // All warps must finish reading A_sh/B_sh before the next K step
+            // (or the C_sh store below) overwrites shared memory.
+            __syncthreads();
         } // end k_base loop
 
         // Store C_frag to C_sh
