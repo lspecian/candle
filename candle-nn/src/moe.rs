@@ -205,7 +205,7 @@ pub fn moe_gemm_gguf(
         );
         let dev = input.device().as_cuda_device()?;
 
-        // Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5
+        // Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5, Q4_0: 6
         let gguf_dtype = match weights.dtype() {
             GgmlDType::Q8_0 => 0,
             GgmlDType::Q4K => 1,
@@ -213,9 +213,10 @@ pub fn moe_gemm_gguf(
             GgmlDType::Q3K => 3,
             GgmlDType::Q5K => 4,
             GgmlDType::Q6K => 5,
+            GgmlDType::Q4_0 => 6,
             _ => {
                 candle::bail!(
-                    "moe_gemm_gguf `ISQ` only accept q2k, q3k, q4k, q5k, q6k or q8_0 weights!"
+                    "moe_gemm_gguf `ISQ` only accept q2k, q3k, q4k, q5k, q6k, q8_0 or q4_0 weights!"
                 )
             }
         };
@@ -245,7 +246,9 @@ pub fn moe_gemm_gguf(
             _ => candle::bail!("experts_ids must be a cuda tensor"),
         };
 
-        let output = unsafe { dev.alloc::<f32>(size_m * size_n) }?;
+        // Zeroed so skipped (expert < 0) assignments read as 0 in both the decode
+        // and the prefill kernel; required by crabinfer expert offload (14-03).
+        let output = dev.alloc_zeros::<f32>(size_m * size_n)?;
         let stream = dev.cuda_stream().cu_stream() as i64;
         use candle::op::BackpropOp;
         use core::ffi::c_void;
