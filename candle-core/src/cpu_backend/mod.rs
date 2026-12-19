@@ -1406,6 +1406,57 @@ impl Map2 for MatMul {
         } else {
             (b, m, n, k)
         };
+        // gemm's m == 1 path (gemv) ignores `parallelism`, so every
+        // batch-1 decode linear ran on one core. A gemv streams the whole
+        // weight from DRAM once; a few cores saturate the memory bandwidth
+        // (~1.5x over one core measured on a Ryzen 5900HX, more parts
+        // contend), so split the output columns into at most
+        // GEMV_MAX_PARTS chunks of at least GEMV_MIN_COLS.
+        const GEMV_MAX_PARTS: usize = 4;
+        const GEMV_MIN_COLS: usize = 64;
+        const GEMV_MIN_WORK: usize = 1 << 18;
+        let parts = num_threads.min(GEMV_MAX_PARTS).min(n / GEMV_MIN_COLS);
+        if m == 1 && parts > 1 && n * k >= GEMV_MIN_WORK {
+            let chunk = n.div_ceil(parts);
+            for step in 0..b {
+                // Raw pointers as usize so the closure is Send; chunks write
+                // disjoint dst columns.
+                let lhs_p = lhs[step * a_skip..].as_ptr() as usize;
+                let rhs_p = rhs[step * b_skip..].as_ptr() as usize;
+                let dst_p = dst[step * c_skip..].as_mut_ptr() as usize;
+                (0..parts).into_par_iter().for_each(|p| {
+                    let j0 = p * chunk;
+                    if j0 >= n {
+                        return;
+                    }
+                    let nn = chunk.min(n - j0);
+                    unsafe {
+                        gemm(
+                            1,
+                            nn,
+                            k,
+                            (dst_p as *mut T).add(j0 * dst_cs),
+                            dst_cs as isize,
+                            dst_rs as isize,
+                            false,
+                            lhs_p as *const T,
+                            lhs_cs as isize,
+                            lhs_rs as isize,
+                            (rhs_p as *const T).add(j0 * rhs_cs),
+                            rhs_cs as isize,
+                            rhs_rs as isize,
+                            T::zero(),
+                            T::one(),
+                            false,
+                            false,
+                            false,
+                            Parallelism::None,
+                        )
+                    }
+                });
+            }
+            return Ok(dst);
+        }
         for step in 0..b {
             let lhs_p = &lhs[step * a_skip..];
             let rhs_p = &rhs[step * b_skip..];
