@@ -210,6 +210,9 @@ __global__ void moe_gemm_grouped_kernel(
                     if (topk_weights) {
                         val *= topk_weights[token_index];
                     }
+                    // from_float(half&) reinterprets the f16 bits (fixed in moe_utils.cuh;
+                    // this comment also changes this file's hash so cudaforge, which
+                    // does not track included headers, recompiles it).
                     from_float(output[(size_t)token_index * size_n + n_global], val);
                 }
             }
