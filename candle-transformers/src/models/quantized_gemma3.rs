@@ -14,12 +14,12 @@
 //! - [Gemma 3 Models](https://blog.google/technology/developers/gemma-3/)
 //!
 
-use crate::quantized_nn::RmsNorm;
+use crate::quantized_nn::{QuantizedEmbedding, RmsNorm};
 use candle::quantized::gguf_file;
 use candle::quantized::QTensor;
 use candle::D;
 use candle::{DType, Device, IndexOp, Result, Tensor};
-use candle_nn::{Embedding, Module};
+use candle_nn::Module;
 
 pub const MAX_SEQ_LEN: usize = 131072; // Gemma 3 supports 128K context window
 pub const DEFAULT_SLIDING_WINDOW_TYPE: usize = 6;
@@ -35,7 +35,11 @@ struct QMatMul {
 
 impl QMatMul {
     fn from_qtensor(qtensor: QTensor) -> Result<Self> {
-        let inner = candle::quantized::QMatMul::from_qtensor(qtensor)?;
+        Self::from_arc(std::sync::Arc::new(qtensor))
+    }
+
+    fn from_arc(qtensor: std::sync::Arc<QTensor>) -> Result<Self> {
+        let inner = candle::quantized::QMatMul::from_arc(qtensor)?;
         let span = tracing::span!(tracing::Level::TRACE, "qmatmul");
         Ok(Self { inner, span })
     }
@@ -248,7 +252,7 @@ impl LayerWeights {
 
 #[derive(Debug, Clone)]
 pub struct ModelWeights {
-    tok_embeddings: Embedding,
+    tok_embeddings: QuantizedEmbedding,
     embedding_length: usize,
     layers: Vec<LayerWeights>,
     norm: RmsNorm,
@@ -315,15 +319,20 @@ impl ModelWeights {
         let neg_inf = Tensor::new(f32::NEG_INFINITY, device)?;
 
         // Load token embeddings and output projection
-        let tok_embeddings = ct.tensor(reader, "token_embd.weight", device)?;
-        let tok_embeddings = tok_embeddings.dequantize(device)?;
+        // Kept quantized: only the looked-up rows are dequantized per forward.
+        let tok_embeddings = QuantizedEmbedding::new(std::sync::Arc::new(ct.tensor(
+            reader,
+            "token_embd.weight",
+            device,
+        )?))?;
         let norm = RmsNorm::from_qtensor(
             ct.tensor(reader, "output_norm.weight", device)?,
             rms_norm_eps,
         )?;
         let output = match ct.tensor(reader, "output.weight", device) {
-            Ok(tensor) => tensor,
-            Err(_) => ct.tensor(reader, "token_embd.weight", device)?, // Use tied weights if output.weight doesn't exist
+            Ok(tensor) => std::sync::Arc::new(tensor),
+            // Tied weights: share the embedding's quantized table.
+            Err(_) => tok_embeddings.weight().clone(),
         };
 
         let mut layers = Vec::with_capacity(block_count);
@@ -426,11 +435,11 @@ impl ModelWeights {
         let span_output = tracing::span!(tracing::Level::TRACE, "output");
 
         Ok(Self {
-            tok_embeddings: Embedding::new(tok_embeddings, embedding_length),
+            tok_embeddings,
             embedding_length,
             layers,
             norm,
-            output: QMatMul::from_qtensor(output)?,
+            output: QMatMul::from_arc(output)?,
             span,
             span_output,
         })

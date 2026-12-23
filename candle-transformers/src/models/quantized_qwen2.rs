@@ -13,12 +13,15 @@
 //! - [Model Card](https://huggingface.co/Qwen/Qwen2)
 //!
 
-use crate::{quantized_nn::RmsNorm, utils::repeat_kv};
+use crate::{
+    quantized_nn::{QuantizedEmbedding, RmsNorm},
+    utils::repeat_kv,
+};
 use candle::{
     quantized::{gguf_file, QMatMul},
     DType, Device, IndexOp, Result, Tensor,
 };
-use candle_nn::{Embedding, Module};
+use candle_nn::Module;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -148,7 +151,7 @@ impl LayerWeights {
 }
 
 pub struct ModelWeights {
-    tok_embeddings: Embedding,
+    tok_embeddings: QuantizedEmbedding,
     layers: Vec<LayerWeights>,
     norm: RmsNorm,
     output: QMatMul,
@@ -202,8 +205,12 @@ impl ModelWeights {
 
         let neg_inf = Tensor::new(f32::NEG_INFINITY, device)?;
 
-        let tok_embeddings = ct.tensor(reader, "token_embd.weight", device)?;
-        let tok_embeddings = tok_embeddings.dequantize(device)?;
+        // Kept quantized: only the looked-up rows are dequantized per forward.
+        let tok_embeddings = QuantizedEmbedding::new(std::sync::Arc::new(ct.tensor(
+            reader,
+            "token_embd.weight",
+            device,
+        )?))?;
         let norm = RmsNorm::from_qtensor(
             ct.tensor(reader, "output_norm.weight", device)?,
             rms_norm_eps,
@@ -211,8 +218,8 @@ impl ModelWeights {
         let output = match ct.tensor(reader, "output.weight", device) {
             Ok(v) => QMatMul::from_qtensor(v)?,
             _ => {
-                // use tie_word_embeddings
-                QMatMul::from_qtensor(ct.tensor(reader, "token_embd.weight", device)?)?
+                // use tie_word_embeddings: share the embedding's quantized table
+                QMatMul::from_arc(tok_embeddings.weight().clone())?
             }
         };
 
@@ -283,7 +290,7 @@ impl ModelWeights {
         let span_output = tracing::span!(tracing::Level::TRACE, "output");
 
         Ok(Self {
-            tok_embeddings: Embedding::new(tok_embeddings, embedding_length),
+            tok_embeddings,
             layers,
             norm,
             output,

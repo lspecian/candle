@@ -7,13 +7,16 @@
 //! - [Qwen3 Models](https://huggingface.co/Qwen/Qwen3-0.6B) (architecture based on official implementations)
 //!
 use super::with_tracing::QMatMul;
-use crate::{quantized_nn::RmsNorm, utils::repeat_kv};
+use crate::{
+    quantized_nn::{QuantizedEmbedding, RmsNorm},
+    utils::repeat_kv,
+};
 use candle::quantized::{gguf_file, QTensor};
 use candle::{DType, Device, Result, Storage, Tensor};
 use candle_nn::attention::cpu_flash::causal::causal_decode_f32_interleaved;
 use candle_nn::attention::{flash_attn, AttnMask};
 use candle_nn::kv_cache::{ConcatKvCache, InterleavedKvCache, RawInterleavedKvCache};
-use candle_nn::{Activation, Embedding, Module};
+use candle_nn::{Activation, Module};
 use std::io::{Read, Seek};
 use std::sync::Arc;
 
@@ -449,7 +452,7 @@ impl LayerWeights {
 
 #[derive(Debug, Clone)]
 pub struct ModelWeights {
-    embed_tokens: Embedding,
+    embed_tokens: QuantizedEmbedding,
     layers: Vec<LayerWeights>,
     norm: RmsNorm,
     lm_head: QMatMul,
@@ -489,8 +492,14 @@ impl ModelWeights {
             None => DType::F16,
         };
 
-        let embed_tensor = gg.tensor("token_embd.weight")?;
-        let embed_tokens = Embedding::new(embed_tensor.dequantize(device)?, hidden_size);
+        // Kept quantized: only the looked-up rows are dequantized per forward.
+        let embed_tokens = QuantizedEmbedding::new(Arc::new(gg.tensor("token_embd.weight")?))?;
+        if embed_tokens.hidden_size() != hidden_size {
+            candle::bail!(
+                "token_embd.weight hidden size {} != qwen3.embedding_length {hidden_size}",
+                embed_tokens.hidden_size()
+            )
+        }
 
         let rotary = Arc::new(RotaryEmbedding::new(
             dtype,
@@ -515,12 +524,13 @@ impl ModelWeights {
         }
 
         let norm = gg.rms_norm("output_norm.weight", rms_norm_eps)?;
-        // Load output projection tensor, falling back to tied embeddings like gemma3
+        // Load output projection tensor, falling back to tied embeddings like gemma3.
+        // A tied head shares the embedding's quantized table instead of a second copy.
         let lm_head_tensor = match gg.tensor("output.weight") {
-            Ok(tensor) => tensor,
-            Err(_) => gg.tensor("token_embd.weight")?,
+            Ok(tensor) => Arc::new(tensor),
+            Err(_) => embed_tokens.weight().clone(),
         };
-        let lm_head = QMatMul::from_weights(lm_head_tensor.into())?;
+        let lm_head = QMatMul::from_weights(lm_head_tensor)?;
         let span = tracing::span!(tracing::Level::TRACE, "model");
         let span_output = tracing::span!(tracing::Level::TRACE, "output");
         Ok(Self {
