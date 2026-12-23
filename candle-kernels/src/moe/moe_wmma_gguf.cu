@@ -39,6 +39,23 @@ constexpr int N_BLK = WARPS_N * WMMA_N; // 32
 // Helper for ceiling division
 #define CEILDIV(A, B) (((A) + (B)-1) / (B))
 
+/// Like count_tokens_per_expert_kernel (moe_utils.cuh) but ignores ids outside
+/// [0, num_experts), so skipped assignments (-1) never index out of bounds.
+static __global__ void count_valid_tokens_per_expert_kernel(
+    const int32_t* expert_ids,
+    int32_t* expert_counts,
+    int size_m,
+    int num_experts)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size_m) {
+        int32_t expert_id = expert_ids[i];
+        if (expert_id >= 0 && expert_id < num_experts) {
+            atomicAdd(&expert_counts[expert_id], 1);
+        }
+    }
+}
+
 // --- GGUF Dequantization Function (Warp-level) ---
 /**
  * @brief Dequantizes a single GGUF block using one warp (32 threads).
@@ -54,7 +71,7 @@ template<typename T>
 __forceinline__ __device__ void dequantize_block_warp(
     T* dequant_out,
     const uint8_t* quant_in,
-    int gguf_dtype //Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5,
+    int gguf_dtype //Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5, Q4_0: 6
 ) {
     using namespace nvcuda;
     switch (gguf_dtype) {
@@ -93,6 +110,24 @@ __forceinline__ __device__ void dequantize_block_warp(
         }
         case 5: { // q6k, 64 lanes
             dequantize_block_q6_K<T>(quant_in, dequant_out);
+            break;
+        }
+        case 6: { // qk = 32, q4_0
+            // Block: half d (2B), uint8_t qs[16] (16B); value j = d * ((qs[j] & 0xF) - 8),
+            // value j + 16 = d * ((qs[j] >> 4) - 8). Same lane convention as q8_0.
+            int laneId = threadIdx.x;
+            const half* d_ptr = (const half*)quant_in;
+            const uint8_t* qs = quant_in + 2;
+
+            half d_val = (laneId == 0) ? *d_ptr : (half)0.0f;
+            d_val = __shfl_sync(0xFFFFFFFF, d_val, 0);
+            float d_f = __half2float(d_val);
+
+            if (laneId < QK4_0) {
+                const int j = laneId & 15;
+                const int q = (laneId < 16) ? (qs[j] & 0xF) : (qs[j] >> 4);
+                dequant_out[laneId] = T( (float)(q - 8) * d_f );
+            }
             break;
         }
         default:
@@ -268,6 +303,9 @@ __global__ void moe_gemm_gguf_prefill_kernel(
                 
                 mma_sync(c_frag, a_frag, b_frag, c_frag);
             }
+            // All warps must finish reading A_sh/B_sh before the next K step
+            // (or the C_sh store below) overwrites shared memory.
+            __syncthreads();
         } // end k_base loop
 
         // Store C_frag to C_sh
@@ -348,6 +386,14 @@ __global__ void moe_gemm_gguf_prefill_kernel(
             sorted_token_ids, expert_offsets, topk_weights,\
             output, num_experts, topk, size_m, size_n, size_k, gguf_type\
         );\
+    } else if (gguf_type == 6) { \
+        dim3 block(32, WARPS_PER_BLOCK, 1);\
+        moe_gemm_gguf_prefill_kernel<DTYPE, QK4_0, block_q4_0, 32><<<grid, block, smem_bytes, stream>>>(\
+            reinterpret_cast<const DTYPE*>(input),\
+            reinterpret_cast<const uint8_t*>(weights),\
+            sorted_token_ids, expert_offsets, topk_weights,\
+            output, num_experts, topk, size_m, size_n, size_k, gguf_type\
+        );\
     }
 
 
@@ -364,7 +410,7 @@ extern "C" void moe_gemm_gguf_prefill(
     int size_n,
     int size_k,
     int input_dtype,      // 0 = half, 1 = bfloat16
-    int gguf_type, //Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5,
+    int gguf_type, //Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5, Q4_0: 6
     cudaStream_t stream
 ) {
     int32_t* expert_counts;
@@ -372,7 +418,24 @@ extern "C" void moe_gemm_gguf_prefill(
 
     int32_t* expert_offsets;
     cudaMallocAsync(&expert_offsets, (num_experts + 1) * sizeof(int32_t), stream);
-    calculate_expert_offsets(expert_ids, size_m, expert_counts, expert_offsets, num_experts, stream);
+    // Light offsets (single-block scan, num_experts <= 1024): the thrust path
+    // (calculate_expert_offsets) synchronizes the stream (crabinfer 12-03/14-03).
+    // Ids outside [0, num_experts) (e.g. -1 = skipped assignment) are not counted,
+    // so they must sort AFTER all valid ids (ascending as u32 does that); their
+    // output rows are left untouched (zero-initialized by the caller).
+    if (num_experts > 1024) {
+        // Single-block scan limit: keep the previous (syncing, no-skip) path.
+        calculate_expert_offsets(expert_ids, size_m, expert_counts, expert_offsets, num_experts, stream);
+    } else {
+        cudaMemsetAsync(expert_counts, 0, num_experts * sizeof(int32_t), stream);
+        int threads = 256;
+        int blocks = (size_m + threads - 1) / threads;
+        count_valid_tokens_per_expert_kernel<<<blocks, threads, 0, stream>>>(
+            expert_ids, expert_counts, size_m, num_experts);
+        int scan_threads = num_experts < 32 ? 32 : num_experts;
+        expert_prefix_sum_kernel<<<1, scan_threads, scan_threads * sizeof(int32_t), stream>>>(
+            expert_counts, expert_offsets, num_experts);
+    }
     
     int grid_n = CEILDIV(size_n, N_BLK);
     dim3 grid(num_experts, grid_n, 1);
@@ -390,6 +453,9 @@ extern "C" void moe_gemm_gguf_prefill(
         block_size_bytes = sizeof(block_q3_K);
     } else if (gguf_type == 4) {//Q5K: 4,
         block_size_bytes = sizeof(block_q5_K);
+    } else if (gguf_type == 6) {//Q4_0: 6,
+        block_size_bytes = sizeof(block_q4_0);
+        qk = QK4_0;
     }
 
     // 1. A tile: [M_BLK, qk] (dequantized)

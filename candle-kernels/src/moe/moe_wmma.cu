@@ -210,6 +210,9 @@ __global__ void moe_gemm_grouped_kernel(
                     if (topk_weights) {
                         val *= topk_weights[token_index];
                     }
+                    // from_float(half&) reinterprets the f16 bits (fixed in moe_utils.cuh;
+                    // this comment also changes this file's hash so cudaforge, which
+                    // does not track included headers, recompiles it).
                     from_float(output[(size_t)token_index * size_n + n_global], val);
                 }
             }
@@ -249,11 +252,14 @@ extern "C" void moe_gemm_wmma(
     bool is_prefill,
     cudaStream_t stream
 ) {
-    if (is_prefill) {
-        calculate_expert_offsets(expert_ids, size_m, expert_counts, expert_offsets, num_experts, stream);
-    } else {
-        calculate_expert_offsets_light(expert_ids, size_m, expert_counts, expert_offsets, num_experts, stream);
-    }
+    // Always use the light offsets (custom single-block scan). The thrust path
+    // (calculate_expert_offsets) runs inclusive_scan with thrust::cuda::par.on(stream),
+    // which synchronizes the stream and may allocate temporary storage; that breaks
+    // the zero-host-sync MoE layer contract (crabinfer 12-03). The light scan has no
+    // limit on size_m (the count kernel is grid-strided over blocks); its only limit is
+    // num_experts <= 1024 (one block), which callers must enforce.
+    // `is_prefill` now only selects the WMMA tile shape below.
+    calculate_expert_offsets_light(expert_ids, size_m, expert_counts, expert_offsets, num_experts, stream);
 
     int grid_n = CEILDIV(size_n, vllm_rs::N_BLK);
     dim3 grid(num_experts, grid_n, 1);

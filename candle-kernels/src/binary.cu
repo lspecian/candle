@@ -77,6 +77,22 @@ BINARY_OP(uint8_t, bmaximum_u8, maxg(x, y));
 BINARY_OP(uint32_t, bmaximum_u32, maxg(x, y));
 BINARY_OP(int64_t, bmaximum_i64, maxg(x, y));
 
+// I32 arithmetic
+BINARY_OP(int32_t, badd_i32, x + y)
+BINARY_OP(int32_t, bsub_i32, x - y)
+BINARY_OP(int32_t, bmul_i32, x * y)
+BINARY_OP(int32_t, bdiv_i32, x / y)
+BINARY_OP(int32_t, bminimum_i32, ming(x, y))
+BINARY_OP(int32_t, bmaximum_i32, maxg(x, y))
+
+// I16 arithmetic
+BINARY_OP(int16_t, badd_i16, x + y)
+BINARY_OP(int16_t, bsub_i16, x - y)
+BINARY_OP(int16_t, bmul_i16, x * y)
+BINARY_OP(int16_t, bdiv_i16, x / y)
+BINARY_OP(int16_t, bminimum_i16, ming(x, y))
+BINARY_OP(int16_t, bmaximum_i16, maxg(x, y))
+
 BINARY_OP_OUT(float, uint8_t, eq_f32, x == y)
 BINARY_OP_OUT(double, uint8_t, eq_f64, x == y)
 BINARY_OP_OUT(uint8_t, uint8_t, eq_u8, x == y)
@@ -112,3 +128,19 @@ BINARY_OP_OUT(double, uint8_t, ge_f64, x >= y)
 BINARY_OP_OUT(uint8_t, uint8_t, ge_u8, x >= y)
 BINARY_OP_OUT(uint32_t, uint8_t, ge_u32, x >= y)
 BINARY_OP_OUT(int64_t, uint8_t, ge_i64, x >= y)
+
+// I32 comparisons
+BINARY_OP_OUT(int32_t, uint8_t, eq_i32, x == y)
+BINARY_OP_OUT(int32_t, uint8_t, ne_i32, x != y)
+BINARY_OP_OUT(int32_t, uint8_t, lt_i32, x < y)
+BINARY_OP_OUT(int32_t, uint8_t, le_i32, x <= y)
+BINARY_OP_OUT(int32_t, uint8_t, gt_i32, x > y)
+BINARY_OP_OUT(int32_t, uint8_t, ge_i32, x >= y)
+
+// I16 comparisons
+BINARY_OP_OUT(int16_t, uint8_t, eq_i16, x == y)
+BINARY_OP_OUT(int16_t, uint8_t, ne_i16, x != y)
+BINARY_OP_OUT(int16_t, uint8_t, lt_i16, x < y)
+BINARY_OP_OUT(int16_t, uint8_t, le_i16, x <= y)
+BINARY_OP_OUT(int16_t, uint8_t, gt_i16, x > y)
+BINARY_OP_OUT(int16_t, uint8_t, ge_i16, x >= y)

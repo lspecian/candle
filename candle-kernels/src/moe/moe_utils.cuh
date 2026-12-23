@@ -178,7 +178,12 @@ inline __device__ uint16_t float_to_half(float f) {
 }
 
 inline __device__ void from_float(half& dst, float src) {
-  dst = static_cast<half>(float_to_half(src));
+  // float_to_half returns the raw f16 bits; reinterpret them. (The previous
+  // `static_cast<half>(bits)` converted the integer VALUE, so every f16
+  // moe_gemm output was wrong: 64.0 came out as 21504.0 == 0x5400.)
+  __half_raw raw;
+  raw.x = float_to_half(src);
+  dst = half(raw);
 }
 
 inline __device__ void from_float(__nv_bfloat16& dst, float src) {
