@@ -1770,3 +1770,30 @@ fn bench_qmatmul_prefill_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+/// `QStorage::from_data` with `Cow::Owned` bytes must not read freed memory:
+/// the device copy has to come from the live owned buffer. The buffer is large
+/// enough (> the glibc mmap threshold) that a premature drop unmaps it, so a
+/// use-after-free crashes or yields garbage instead of silently passing.
+#[cfg(feature = "cuda")]
+#[test]
+fn qstorage_from_owned_data_cuda() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let (rows, cols) = (2048usize, 2048usize);
+    let src: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i % 977) as f32 / 977.0 - 0.5) * 3.0)
+        .collect();
+    let src = Tensor::from_vec(src, (rows, cols), &Device::Cpu)?;
+    for dtype in [GgmlDType::Q4_0, GgmlDType::Q8_0, GgmlDType::F32] {
+        let cpu_q = quantized::QTensor::quantize(&src, dtype)?;
+        let expected = cpu_q.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+        let bytes: Vec<u8> = cpu_q.data()?.into_owned();
+        assert!(bytes.len() > 1 << 20);
+        let st = quantized::QStorage::from_data(Cow::Owned(bytes), &dev, dtype)?;
+        let qt = quantized::QTensor::new(st, (rows, cols))?;
+        let got = qt.dequantize(&dev)?.flatten_all()?.to_vec1::<f32>()?;
+        let mismatches = expected.iter().zip(&got).filter(|(a, b)| a != b).count();
+        assert_eq!(mismatches, 0, "{dtype:?}: {mismatches} mismatched values");
+    }
+    Ok(())
+}

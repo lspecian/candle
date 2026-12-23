@@ -45,6 +45,33 @@ fn pad(p: usize, q: usize) -> usize {
     ceil_div(p, q) * q
 }
 
+/// Upload quantized weight bytes into a buffer padded by `MATRIX_ROW_PADDING`
+/// elements, with the padding zeroed.
+///
+/// The MMQ kernels (`mul_mat_q*`, used for more than 8 rhs rows) step over K
+/// in chunks of `WARP_SIZE / qi` blocks without a bound check, so when the
+/// blocks per row are not a multiple of that chunk the last weight row reads
+/// into the padding. The matching activation blocks are zero, but a NaN/Inf
+/// scale read from uninitialized padding still poisons the output
+/// (`NaN * 0 = NaN`). Allocations come from the stream-ordered pool, so the
+/// padding holds whatever an earlier, freed buffer left there (e.g. the
+/// weights of a model loaded and dropped earlier in the process). llama.cpp
+/// zeroes this padding for the same reason.
+fn alloc_padded_weights(
+    device: &CudaDevice,
+    data: &[u8],
+    dtype: GgmlDType,
+) -> Result<CudaSlice<u8>> {
+    let padded_len = data.len() + MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size();
+    let mut inner = unsafe { device.alloc::<u8>(padded_len)? };
+    device.memcpy_htod(data, &mut inner.slice_mut(..data.len()))?;
+    device
+        .cuda_stream()
+        .memset_zeros(&mut inner.slice_mut(data.len()..))
+        .w()?;
+    Ok(inner)
+}
+
 fn quantize_q8_1(
     src: &CudaView<f32>,
     dst: &mut CudaSlice<u8>,
@@ -712,11 +739,7 @@ impl QCudaStorage {
         let mut qcpu_storage = crate::Device::Cpu.qzeros(src_len, self.dtype)?;
         qcpu_storage.quantize(&src)?;
         let data = qcpu_storage.data()?;
-        let padded_len =
-            data.len() + MATRIX_ROW_PADDING * self.dtype.type_size() / self.dtype.block_size();
-        let mut inner = unsafe { self.device.alloc::<u8>(padded_len)? };
-        self.device
-            .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
+        let inner = alloc_padded_weights(&self.device, &data[..], self.dtype)?;
         self.data = PaddedCudaSlice {
             inner,
             len: data.len(),
@@ -740,11 +763,7 @@ impl QCudaStorage {
         let mut qcpu_storage = crate::Device::Cpu.qzeros(src_len, self.dtype)?;
         qcpu_storage.quantize_imatrix(&src, imatrix_weights, n_per_row)?;
         let data = qcpu_storage.data()?;
-        let padded_len =
-            data.len() + MATRIX_ROW_PADDING * self.dtype.type_size() / self.dtype.block_size();
-        let mut inner = unsafe { self.device.alloc::<u8>(padded_len)? };
-        self.device
-            .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
+        let inner = alloc_padded_weights(&self.device, &data[..], self.dtype)?;
         self.data = PaddedCudaSlice {
             inner,
             len: data.len(),
@@ -769,11 +788,7 @@ impl QCudaStorage {
         }
 
         let data = qcpu_storage.data()?;
-        let padded_len =
-            data.len() + MATRIX_ROW_PADDING * self.dtype.type_size() / self.dtype.block_size();
-        let mut inner = unsafe { self.device.alloc::<u8>(padded_len)? };
-        self.device
-            .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
+        let inner = alloc_padded_weights(&self.device, &data[..], self.dtype)?;
         self.data = PaddedCudaSlice {
             inner,
             len: data.len(),
@@ -793,11 +808,7 @@ impl QCudaStorage {
         }
 
         let data = qcpu_storage.data()?;
-        let padded_len =
-            data.len() + MATRIX_ROW_PADDING * self.dtype.type_size() / self.dtype.block_size();
-        let mut inner = unsafe { self.device.alloc::<u8>(padded_len)? };
-        self.device
-            .memcpy_htod(&*data, &mut inner.slice_mut(..data.len()))?;
+        let inner = alloc_padded_weights(&self.device, &data[..], self.dtype)?;
         self.data = PaddedCudaSlice {
             inner,
             len: data.len(),
@@ -994,9 +1005,7 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
         std::slice::from_raw_parts(data.as_ptr() as *const u8, core::mem::size_of_val(data))
     };
     let dtype = T::DTYPE;
-    let padded_len = data.len() + MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size();
-    let mut inner = device.alloc_zeros::<u8>(padded_len)?;
-    device.memcpy_htod(data, &mut inner.slice_mut(..data.len()))?;
+    let inner = alloc_padded_weights(device, data, dtype)?;
     Ok(QStorage::Cuda(QCudaStorage {
         data: PaddedCudaSlice {
             inner,
