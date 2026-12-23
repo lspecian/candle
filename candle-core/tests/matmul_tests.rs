@@ -294,3 +294,39 @@ test_device!(
 );
 test_device!(squeeze_mm, squeeze_mm_cpu, squeeze_mm_gpu, squeeze_mm_metal);
 test_device!(mm_layout, mm_layout_cpu, mm_layout_gpu, mm_layout_metal);
+
+/// Row-vector matmuls (m == 1) large enough for the CPU backend's
+/// column-split parallel gemv: contiguous and transposed (Linear-style
+/// `w.broadcast_left(b).t()`) weights, batched, odd column counts, F32 and
+/// F64, against a scalar reference.
+#[test]
+fn row_vector_matmul_parallel_split() -> Result<()> {
+    let dev = &Device::Cpu;
+    for &(b, k, n) in &[(1usize, 512usize, 1031usize), (2, 300, 2049), (3, 1024, 257)] {
+        let x = Tensor::randn(0f32, 1f32, (b, 1, k), dev)?;
+        let w = Tensor::randn(0f32, 1f32, (n, k), dev)?;
+        let xv = x.flatten_all()?.to_vec1::<f32>()?;
+        let wv = w.flatten_all()?.to_vec1::<f32>()?;
+        let mut want = vec![0f64; b * n];
+        for s in 0..b {
+            for j in 0..n {
+                want[s * n + j] = (0..k).map(|i| xv[s * k + i] as f64 * wv[j * k + i] as f64).sum();
+            }
+        }
+        let check = |got: Tensor, what: &str| -> Result<()> {
+            assert_eq!(got.dims(), &[b, 1, n], "{what}");
+            let got = got.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?;
+            let err = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0f64, f64::max);
+            assert!(err < 1e-3, "{what} b={b} k={k} n={n}: max|diff| {err}");
+            Ok(())
+        };
+        // Transposed weight (rhs column stride k), as QMatMul::Tensor / Linear.
+        check(x.matmul(&w.broadcast_left(b)?.t()?)?, "transposed f32")?;
+        // Contiguous [b, k, n] rhs (rhs column stride 1).
+        let wt = w.t()?.contiguous()?.broadcast_left(b)?.contiguous()?;
+        check(x.matmul(&wt)?, "contiguous f32")?;
+        let x64 = x.to_dtype(DType::F64)?;
+        check(x64.matmul(&w.to_dtype(DType::F64)?.broadcast_left(b)?.t()?)?, "transposed f64")?;
+    }
+    Ok(())
+}
