@@ -2050,6 +2050,7 @@ impl BackendDevice for MetalDevice {
             seed,
             seed_value: Arc::new(RwLock::new(299792458)),
             residency_set,
+            fresh_allocations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
