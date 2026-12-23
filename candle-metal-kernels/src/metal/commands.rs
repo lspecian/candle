@@ -283,6 +283,25 @@ impl Commands {
         Ok(())
     }
 
+    /// True when no GPU work is pending: the current command buffer has no encoders and every
+    /// committed command buffer has finished (completed or errored). Work encoded by another
+    /// thread after this returns is not covered; callers must first make sure nothing else can
+    /// reference the resource they are about to touch from the CPU.
+    pub fn is_idle(&self) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        if state.current_encoder.is_some() || self.compute_count.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        state.in_flight.iter().all(|cb| {
+            matches!(
+                cb.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            )
+        })
+    }
+
     pub fn flush(&self) -> Result<(), MetalKernelError> {
         let mut state = self.state.lock()?;
         if self.compute_count.load(Ordering::Acquire) > 0 {

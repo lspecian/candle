@@ -266,45 +266,49 @@ impl MetalDevice {
         Ok(buffer)
     }
 
-    /// Creates a new buffer from data, reusing a pooled buffer when possible.
+    /// Creates a new buffer from data, reusing a pooled buffer when that is provably safe.
     ///
-    /// Checks the buffer pool for an unused buffer of **exactly** `size` bytes.
-    /// If found, the data is copied into the existing Metal allocation, avoiding a
-    /// new `MTLDevice.newBufferWithBytes` call.  This is critical on iOS where
-    /// Metal's allocator retains freed pages — reusing the same buffer prevents
-    /// the 2× memory spike that occurs when old retained pages coexist with a
-    /// fresh allocation, which can trigger jetsam kills on memory-constrained
-    /// devices.
+    /// Reuse is only attempted while the device has **no pending GPU work**. The data is
+    /// written by the CPU at once, so a pooled buffer whose last tensor was dropped while a
+    /// queued, uncommitted or in-flight kernel still reads it must not be overwritten: `Arc`
+    /// strong counts track CPU references only. While work is pending this always allocates
+    /// fresh, which is upstream candle's behaviour.
+    ///
+    /// When idle (e.g. reloading a model after its old weights were dropped and the last
+    /// readback waited), an unused pooled buffer of **exactly** `size` bytes is refilled
+    /// instead of calling `MTLDevice.newBufferWithBytes`. This matters on iOS where Metal's
+    /// allocator retains freed pages: reusing the same buffer avoids the 2x memory spike of
+    /// old retained pages plus a fresh allocation, which can trigger jetsam kills.
     ///
     /// Only exact-size matches are used (not "at least size") because callers may
-    /// depend on `buffer.length()` matching the data size.  When reloading the
-    /// same model, all tensor sizes are identical so exact matches are guaranteed.
-    ///
-    /// If no suitable buffer is available, falls back to allocating a new one via
-    /// [newBufferWithBytes](https://developer.apple.com/documentation/metal/mtldevice/1433429-newbufferwithbytes).
+    /// depend on `buffer.length()` matching the data size.
     pub fn new_buffer_with_data<T>(&self, data: &[T]) -> Result<Arc<Buffer>> {
         let size = core::mem::size_of_val(data);
 
-        // Try to reuse an existing unused buffer with exactly the same size.
-        // We only match exact sizes (not "at least size") to ensure
-        // buffer.length() == size, which downstream code may rely on.
-        {
+        // Claim a candidate first (strong_count -> 2 so no other allocation can take it, and
+        // no new GPU work can reference it), then check that all previously encoded work has
+        // finished. Checking idleness before claiming would race with another thread encoding
+        // a read of the buffer and dropping its tensor in between.
+        let claimed = {
             let buffers = self.buffers.write().map_err(MetalError::from)?;
-            if let Some(subbuffers) = buffers.get(&size) {
-                // Find the first buffer with strong_count == 1 (only held by pool)
-                if let Some(reusable) = subbuffers.iter().find(|b| Arc::strong_count(*b) == 1) {
-                    let existing = reusable.clone(); // strong_count -> 2, no longer "available"
-                    drop(buffers); // Release lock before large memcpy
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            data.as_ptr() as *const u8,
-                            existing.contents(),
-                            size,
-                        );
-                    }
-                    return Ok(existing);
+            buffers
+                .get(&size)
+                .and_then(|subbuffers| subbuffers.iter().find(|b| Arc::strong_count(*b) == 1))
+                .cloned()
+        };
+        if let Some(existing) = claimed {
+            if self.commands.is_idle() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr() as *const u8,
+                        existing.contents(),
+                        size,
+                    );
                 }
+                return Ok(existing);
             }
+            // GPU work may still read it; leave it to GPU-ordered reuse or the next wait.
+            drop(existing);
         }
 
         // No reusable buffer — allocate a fresh one from Metal.
@@ -449,8 +453,9 @@ impl<'a> BufferBuilder<'a> {
         self.ready(BufferInit::Zeros(size))
     }
 
-    /// Allocate a shared buffer initialized from data. Always allocates; does not
-    /// reuse the pool.
+    /// Allocate a shared buffer initialized from data. Reuses an exact-size pooled
+    /// buffer only when the device has no pending GPU work; see
+    /// [`MetalDevice::new_buffer_with_data`].
     pub fn with_data<T>(self, data: &'a [T]) -> ReadyBufferBuilder<'a> {
         self.ready(BufferInit::Data(Box::new(move |device| {
             device.new_buffer_with_data(data)
