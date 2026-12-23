@@ -181,6 +181,13 @@ impl MetalDevice {
         Ok(())
     }
 
+    /// Number of times the host has blocked on this device's GPU work: every
+    /// [`Self::wait_until_completed`] / `synchronize` and every [`Self::flush_and_wait_current`]
+    /// (CPU readbacks such as `to_vec*`). Per device (command queue); a relaxed atomic load.
+    pub fn host_wait_count(&self) -> u64 {
+        self.commands.host_wait_count()
+    }
+
     pub fn kernels(&self) -> &Kernels {
         &self.kernels
     }

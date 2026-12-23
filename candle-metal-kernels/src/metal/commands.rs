@@ -8,7 +8,7 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 // Use Retained when appropriate. Gives us a more elegant way of handling memory (peaks) than autoreleasepool.
@@ -123,6 +123,10 @@ pub struct Commands {
     /// Global cross-encoder output map. Maps buffer pointer to the fence of the last encoder
     /// that wrote it, enabling cross-command-buffer ordering for HazardTrackingModeUntracked.
     prev_ce_outputs: PrevCeOutputs,
+    /// Number of host waits: calls of [`Self::flush_and_wait`] (and so
+    /// [`Self::wait_until_completed`]) and [`Self::flush_and_wait_current`], the only paths that
+    /// block the CPU on GPU completion. Counted per call, whether or not work was pending.
+    host_waits: AtomicU64,
 }
 
 unsafe impl Send for Commands {}
@@ -154,7 +158,14 @@ impl Commands {
             compute_per_buffer,
             device,
             prev_ce_outputs: Arc::new(Mutex::new(HashMap::new())),
+            host_waits: AtomicU64::new(0),
         })
+    }
+
+    /// Host waits so far on this command queue (see the `host_waits` field). Relaxed load:
+    /// cheap enough to read per decode step.
+    pub fn host_wait_count(&self) -> u64 {
+        self.host_waits.load(Ordering::Relaxed)
     }
 
     pub fn command_encoder(&self) -> Result<CommandsGuard<'_>, MetalKernelError> {
@@ -233,6 +244,7 @@ impl Commands {
     }
 
     pub fn flush_and_wait(&self) -> Result<(), MetalKernelError> {
+        self.host_waits.fetch_add(1, Ordering::Relaxed);
         let to_wait = {
             let mut state = self.state.lock()?;
             if self.compute_count.load(Ordering::Acquire) > 0 {
@@ -267,6 +279,7 @@ impl Commands {
     /// [`Self::wait_until_completed`] waits on the last in-flight buffer, which a concurrent
     /// `flush_and_wait` on another thread may already have taken, returning before our work ran.
     pub fn flush_and_wait_current(&self) -> Result<(), MetalKernelError> {
+        self.host_waits.fetch_add(1, Ordering::Relaxed);
         let cb = {
             let mut state = self.state.lock()?;
             self.commit_swap_locked(&mut state, 0)?;
