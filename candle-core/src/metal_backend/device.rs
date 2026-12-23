@@ -11,7 +11,7 @@ use objc2_foundation::NSURL;
 use objc2_metal::{MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::MetalError;
 
@@ -69,30 +69,6 @@ pub struct MetalDevice {
     pub(crate) residency_set: Arc<ResidencySet>,
     /// Number of new `MTLBuffer`s the pools had to create (pool misses).
     pub(crate) fresh_allocations: Arc<AtomicU64>,
-}
-
-/// Default for [`pool_retain_bytes`]: unused pooled buffers kept across a readback.
-#[cfg(target_os = "ios")]
-const DEFAULT_POOL_RETAIN_BYTES: usize = 64 << 20;
-#[cfg(not(target_os = "ios"))]
-const DEFAULT_POOL_RETAIN_BYTES: usize = 256 << 20;
-
-/// How many bytes of unused pooled buffers a CPU readback ([`MetalDevice::flush_and_wait_current`])
-/// may leave in the pools. `CANDLE_METAL_POOL_RETAIN_BYTES` overrides it; `0` restores the
-/// previous behaviour of dropping every unused buffer after each readback.
-fn pool_retain_bytes() -> usize {
-    static RETAIN: OnceLock<usize> = OnceLock::new();
-    *RETAIN.get_or_init(|| {
-        std::env::var("CANDLE_METAL_POOL_RETAIN_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_POOL_RETAIN_BYTES)
-    })
-}
-
-/// Whether a readback should sweep the pools, given the bytes their unused buffers hold.
-fn should_sweep_after_readback(unused_bytes: usize, retain_bytes: usize) -> bool {
-    unused_bytes > retain_bytes
 }
 
 // Resource options used for creating buffers. Shared storage mode allows both CPU and GPU to access the buffer.
@@ -166,34 +142,6 @@ impl MetalDevice {
         Ok(())
     }
 
-    /// Bytes held by pooled buffers no tensor references (strong count 1).
-    fn unused_pooled_bytes(&self) -> Result<usize> {
-        let mut total = 0;
-        for pool in [&self.buffers, &self.private_buffers] {
-            let pool = pool.read().map_err(MetalError::from)?;
-            for subbuffers in pool.values() {
-                for b in subbuffers {
-                    if Arc::strong_count(b) == 1 {
-                        total += b.length();
-                    }
-                }
-            }
-        }
-        Ok(total)
-    }
-
-    /// After a readback: keep unused pooled buffers while they hold at most
-    /// [`pool_retain_bytes`], so a decode loop that reads back once per step reuses the same
-    /// buffers every step instead of re-creating them (new `MTLBuffer` + residency commit).
-    /// Above the budget (e.g. after a large prefill) sweep everything as before.
-    fn trim_unused_buffers_after_readback(&self) -> Result<()> {
-        let retain = pool_retain_bytes();
-        if retain == 0 || should_sweep_after_readback(self.unused_pooled_bytes()?, retain) {
-            self.drop_unused_buffers()?;
-        }
-        Ok(())
-    }
-
     /// Number of new `MTLBuffer`s the pooled allocators had to create so far on this device
     /// (`new_buffer`, `allocate_buffer`/`allocate_zeros` misses and every non-reused
     /// `new_buffer_with_data`). Relaxed load; meant for tests and diagnostics.
@@ -234,15 +182,12 @@ impl MetalDevice {
     }
 
     /// Commit and wait on the buffer holding the caller's work; safe for concurrent CPU readbacks.
-    ///
-    /// Unlike [`Self::wait_until_completed`] this does not sweep the buffer pools unless their
-    /// unused buffers exceed `CANDLE_METAL_POOL_RETAIN_BYTES` (default 256 MiB, 64 MiB on iOS).
     pub fn flush_and_wait_current(&self) -> Result<()> {
         self.commands
             .flush_and_wait_current()
             .map_err(MetalError::from)?;
 
-        self.trim_unused_buffers_after_readback()?;
+        self.drop_unused_buffers()?;
         Ok(())
     }
 
@@ -595,14 +540,6 @@ mod tests {
         assert_eq!(buf_size(9), 16);
         assert_eq!(buf_size(1000), 1024);
         assert_eq!(buf_size(1025), 2048);
-    }
-
-    #[test]
-    fn readback_sweep_only_above_retain_budget() {
-        assert!(!should_sweep_after_readback(0, 256 << 20));
-        assert!(!should_sweep_after_readback(256 << 20, 256 << 20));
-        assert!(should_sweep_after_readback((256 << 20) + 1, 256 << 20));
-        assert!(should_sweep_after_readback(1, 0));
     }
 
     #[test]
