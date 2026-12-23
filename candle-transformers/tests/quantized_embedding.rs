@@ -183,7 +183,7 @@ fn tiny_tensors(arch: &str, untied: bool) -> Result<Vec<(String, QTensor)>> {
     ));
     t.push((format!("{p}.attn_norm.weight"), norm(HIDDEN, 10)?));
     t.push((format!("{p}.ffn_norm.weight"), norm(HIDDEN, 12)?));
-    if arch == "qwen3" {
+    if arch == "qwen3" || arch == "qwen3moe" {
         t.push((format!("{p}.attn_q_norm.weight"), norm(HEAD_DIM, 13)?));
         t.push((format!("{p}.attn_k_norm.weight"), norm(HEAD_DIM, 14)?));
     }
@@ -204,7 +204,12 @@ fn tiny_gguf(arch: &str, untied: bool) -> Result<Vec<u8>> {
         k("rope.freq_base"),
         k("rope.dimension_count"),
     ];
-    let md = vec![
+    let moe_keys = [
+        k("expert_count"),
+        k("expert_used_count"),
+        k("expert_feed_forward_length"),
+    ];
+    let mut md = vec![
         ("general.architecture", Value::String(arch.to_string())),
         (keys[0].as_str(), Value::U32(HEADS as u32)),
         (keys[1].as_str(), Value::U32(KV_HEADS as u32)),
@@ -216,6 +221,12 @@ fn tiny_gguf(arch: &str, untied: bool) -> Result<Vec<u8>> {
         (keys[7].as_str(), Value::F32(10000.0)),
         (keys[8].as_str(), Value::U32(HEAD_DIM as u32)),
     ];
+    if arch == "qwen3moe" {
+        // expert_count = 0: every layer is the dense MoeOrMlp::Mlp, which runs on CPU.
+        for key in &moe_keys {
+            md.push((key.as_str(), Value::U32(0)));
+        }
+    }
     write_gguf(&md, &tiny_tensors(arch, untied)?)
 }
 
@@ -258,4 +269,31 @@ fn tied_head_shares_quantized_embedding_cpu() -> Result<()> {
 #[test]
 fn tied_head_shares_quantized_embedding_metal() -> Result<()> {
     check_tied_matches_untied(&Device::new_metal(0)?)
+}
+
+/// `GGUFQWenMoE::clear_kv_cache` resets every layer: after more tokens went through the cache,
+/// clearing and re-running the prompt at offset 0 gives the first run's logits exactly.
+#[test]
+fn quantized_qwen3_moe_clear_kv_cache_cpu() -> Result<()> {
+    use candle_transformers::models::quantized_qwen3_moe::GGUFQWenMoE;
+    let device = Device::Cpu;
+    let bytes = tiny_gguf("qwen3moe", true)?;
+    let mut reader = Cursor::new(bytes);
+    let ct = gguf_file::Content::read(&mut reader)?;
+    let mut m = GGUFQWenMoE::from_gguf(ct, &mut reader, &device, DType::F32)?;
+    let prompt = Tensor::new(&[[5u32, 17, 63, 0]], &device)?;
+    let first = m.forward(&prompt, 0)?;
+    let next = m.forward(&Tensor::new(&[[9u32]], &device)?, 4)?;
+    assert_eq!(next.dims(), &[1, VOCAB]);
+    // Without a reset the prompt would attend over the stale 5-entry cache.
+    m.clear_kv_cache();
+    let again = m.forward(&prompt, 0)?;
+    assert_eq!(
+        max_abs_diff(&first, &again)?,
+        0.0,
+        "logits after clear_kv_cache"
+    );
+    let v = first.flatten_all()?.to_vec1::<f32>()?;
+    assert!(v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0));
+    Ok(())
 }
