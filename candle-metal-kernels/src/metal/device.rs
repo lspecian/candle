@@ -2,7 +2,7 @@ use crate::{
     Buffer, CommandQueue, ComputePipeline, Function, Library, MTLResourceOptions, MetalKernelError,
 };
 use objc2::{rc::Retained, runtime::AnyObject, runtime::ProtocolObject};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSString, NSURL};
 use objc2_metal::{MTLCompileOptions, MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice};
 use std::{ffi::c_void, ptr};
 
@@ -101,15 +101,72 @@ impl Device {
         }
     }
 
+    /// Compile a Metal library from source, retrying on transient XPC failures.
+    ///
+    /// On iOS the Metal shader compiler runs in an XPC service
+    /// (`com.apple.MTLCompilerService`). Under memory pressure iOS can kill
+    /// this service, producing `XPC_ERROR_CONNECTION_INTERRUPTED`. The service
+    /// restarts automatically, so a retry after a short delay usually succeeds.
     pub fn new_library_with_source(
         &self,
         source: &str,
         options: Option<&MTLCompileOptions>,
     ) -> Result<Library, MetalKernelError> {
+        const MAX_RETRIES: u32 = 3;
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+        let mut last_err = None;
+        for attempt in 0..MAX_RETRIES {
+            match self
+                .as_ref()
+                .newLibraryWithSource_options_error(&NSString::from_str(source), options)
+            {
+                Ok(raw) => return Ok(Library::new(raw)),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if attempt + 1 < MAX_RETRIES && msg.contains("XPC") {
+                        tracing::warn!(
+                            "Metal shader compilation failed (attempt {}/{}): {}, retrying...",
+                            attempt + 1,
+                            MAX_RETRIES,
+                            msg
+                        );
+                        std::thread::sleep(RETRY_DELAY);
+                    }
+                    last_err = Some(msg);
+                }
+            }
+        }
+        Err(MetalKernelError::LoadLibraryError(last_err.unwrap_or_default()))
+    }
+
+    /// Load a pre-compiled Metal library (.metallib) from a file path.
+    ///
+    /// Pre-compiled libraries bypass runtime shader compilation entirely,
+    /// avoiding XPC failures on iOS. Build metallib files with:
+    /// ```sh
+    /// xcrun -sdk iphoneos metal -c shader.metal -o shader.air
+    /// xcrun -sdk iphoneos metallib shader.air -o shader.metallib
+    /// ```
+    pub fn new_library_with_url(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Library, MetalKernelError> {
+        let path_str = path.to_string_lossy();
+        // Use from_file_path which correctly handles paths with spaces
+        // and special characters (unlike URLWithString which requires
+        // percent-encoding). This matches how candle-core handles file URLs.
+        let url = NSURL::from_file_path(path)
+            .ok_or_else(|| MetalKernelError::LoadLibraryError(
+                format!("Invalid metallib path: {}", path_str),
+            ))?;
+
         let raw = self
             .as_ref()
-            .newLibraryWithSource_options_error(&NSString::from_str(source), options)
-            .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))?;
+            .newLibraryWithURL_error(&url)
+            .map_err(|e| MetalKernelError::LoadLibraryError(
+                format!("Failed to load metallib '{}': {}", path_str, e),
+            ))?;
 
         Ok(Library::new(raw))
     }

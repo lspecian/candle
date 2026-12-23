@@ -103,6 +103,16 @@ impl MetalDevice {
         &self.device
     }
 
+    /// Set the directory containing pre-compiled `.metallib` files.
+    ///
+    /// When set, kernel loading will try the pre-compiled binary first before
+    /// falling back to runtime source compilation. This is critical on iOS
+    /// where runtime shader compilation can fail with
+    /// `XPC_ERROR_CONNECTION_INTERRUPTED` under memory pressure.
+    pub fn set_metallib_dir(&self, path: impl Into<std::path::PathBuf>) {
+        self.kernels.set_metallib_dir(path);
+    }
+
     fn drop_unused_buffers(&self) -> Result<()> {
         let mut buffers = self.buffers.write().map_err(MetalError::from)?;
         for subbuffers in buffers.values_mut() {
@@ -127,6 +137,16 @@ impl MetalDevice {
             });
         }
         Ok(())
+    }
+
+    /// Release all Metal buffers from the pool that are no longer referenced
+    /// by any tensor. Call this after dropping model weights to reclaim GPU
+    /// memory — without it, buffers stay pooled for reuse indefinitely.
+    ///
+    /// Waits for in-flight GPU work first (upstream only drops pooled buffers
+    /// and residency-set entries after a wait), then sweeps the pools.
+    pub fn release_unused_buffers(&self) -> Result<()> {
+        self.wait_until_completed()
     }
 
     pub fn command_encoder<'a>(&'a self) -> Result<CommandsGuard<'a>> {
@@ -167,6 +187,15 @@ impl MetalDevice {
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// Returns the total number of bytes currently allocated by this Metal device.
+    ///
+    /// Useful for diagnosing memory leaks: if this value doesn't decrease after
+    /// dropping model weights and calling `release_unused_buffers()`, something
+    /// is still holding buffer references.
+    pub fn current_allocated_size(&self) -> usize {
+        self.device.current_allocated_size()
     }
 
     /// Registers buffers in the device's residency set, keeping them
@@ -237,12 +266,48 @@ impl MetalDevice {
         Ok(buffer)
     }
 
-    /// Creates a new buffer from data.
+    /// Creates a new buffer from data, reusing a pooled buffer when possible.
     ///
-    /// Does not require synchronization, as [newBufferWithBytes](https://developer.apple.com/documentation/metal/mtldevice/1433429-newbufferwithbytes)
-    /// allocates the buffer and copies over the existing data before returning the MTLBuffer.
+    /// Checks the buffer pool for an unused buffer of **exactly** `size` bytes.
+    /// If found, the data is copied into the existing Metal allocation, avoiding a
+    /// new `MTLDevice.newBufferWithBytes` call.  This is critical on iOS where
+    /// Metal's allocator retains freed pages — reusing the same buffer prevents
+    /// the 2× memory spike that occurs when old retained pages coexist with a
+    /// fresh allocation, which can trigger jetsam kills on memory-constrained
+    /// devices.
+    ///
+    /// Only exact-size matches are used (not "at least size") because callers may
+    /// depend on `buffer.length()` matching the data size.  When reloading the
+    /// same model, all tensor sizes are identical so exact matches are guaranteed.
+    ///
+    /// If no suitable buffer is available, falls back to allocating a new one via
+    /// [newBufferWithBytes](https://developer.apple.com/documentation/metal/mtldevice/1433429-newbufferwithbytes).
     pub fn new_buffer_with_data<T>(&self, data: &[T]) -> Result<Arc<Buffer>> {
         let size = core::mem::size_of_val(data);
+
+        // Try to reuse an existing unused buffer with exactly the same size.
+        // We only match exact sizes (not "at least size") to ensure
+        // buffer.length() == size, which downstream code may rely on.
+        {
+            let buffers = self.buffers.write().map_err(MetalError::from)?;
+            if let Some(subbuffers) = buffers.get(&size) {
+                // Find the first buffer with strong_count == 1 (only held by pool)
+                if let Some(reusable) = subbuffers.iter().find(|b| Arc::strong_count(*b) == 1) {
+                    let existing = reusable.clone(); // strong_count -> 2, no longer "available"
+                    drop(buffers); // Release lock before large memcpy
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr() as *const u8,
+                            existing.contents(),
+                            size,
+                        );
+                    }
+                    return Ok(existing);
+                }
+            }
+        }
+
+        // No reusable buffer — allocate a fresh one from Metal.
         let new_buffer = self
             .device
             .new_buffer_with_data(data.as_ptr().cast(), size, RESOURCE_OPTIONS)
