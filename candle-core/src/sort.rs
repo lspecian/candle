@@ -233,22 +233,65 @@ impl crate::CustomOp1 for ArgSort {
         while ncols_pad < ncols {
             ncols_pad *= 2;
         }
-        candle_metal_kernels::call_arg_sort(
-            device.metal_device(),
-            &command_encoder,
-            kernels,
-            name,
-            nrows,
-            ncols,
-            ncols_pad,
-            src,
-            &dst,
-        )
-        .map_err(crate::Error::wrap)?;
+        if ncols_pad <= METAL_BITONIC_MAX {
+            // One threadgroup of `ncols_pad` threads per row: unchanged for every last dim the
+            // bitonic kernel can handle.
+            candle_metal_kernels::call_arg_sort(
+                device.metal_device(),
+                &command_encoder,
+                kernels,
+                name,
+                nrows,
+                ncols,
+                ncols_pad,
+                src,
+                &dst,
+            )
+            .map_err(crate::Error::wrap)?;
+        } else {
+            // Apple caps threadgroups at 1024 threads, so the bitonic kernel would silently
+            // return a wrong order here. Use the multi-block MLX merge sort, which is
+            // ascending only; `Tensor::arg_sort_last_dim` reverses its result for descending.
+            use candle_metal_kernels::DType as K;
+            let dtype = storage.dtype();
+            let kdtype = match dtype {
+                DType::U8 => K::U8,
+                DType::U32 => K::U32,
+                DType::I64 => K::I64,
+                DType::F16 => K::F16,
+                DType::BF16 => K::BF16,
+                DType::F32 => K::F32,
+                _ => crate::bail!(
+                    "Metal arg_sort: last dim {ncols} > {METAL_BITONIC_MAX} is not supported for {dtype:?}"
+                ),
+            };
+            if !self.asc {
+                crate::bail!(
+                    "Metal arg_sort: descending sort with last dim {ncols} > {METAL_BITONIC_MAX} \
+                     must go through Tensor::arg_sort_last_dim"
+                );
+            }
+            candle_metal_kernels::call_mlx_arg_sort(
+                device.metal_device(),
+                &command_encoder,
+                kernels,
+                kdtype,
+                nrows,
+                ncols,
+                src,
+                &dst,
+            )
+            .map_err(crate::Error::wrap)?;
+        }
         let dst = crate::MetalStorage::new(dst, device.clone(), el, DType::U32);
         Ok((dst, layout.shape().clone()))
     }
 }
+
+/// Largest (padded) last dim the Metal bitonic argsort handles: one thread per element in a
+/// single threadgroup, and Apple GPUs cap threadgroups at 1024 threads.
+#[cfg(feature = "metal")]
+const METAL_BITONIC_MAX: usize = 1024;
 
 #[allow(unused)]
 fn next_power_of_2(x: usize) -> usize {
@@ -265,6 +308,10 @@ impl Tensor {
     /// If `asc` is `true`, sorting is in ascending order. Otherwise sorting is performed in
     /// descending order. The sort is unstable so there is no guarantees on the final order when it
     /// comes to ties.
+    ///
+    /// On Metal, last dims above 1024 use a multi-block merge sort (U8, U32, I64, F16, BF16 and
+    /// F32; other dtypes return an error). A descending sort there is the ascending sort with
+    /// each row's index order reversed, so ties and NaN placement are the reverse of ascending.
     pub fn arg_sort_last_dim(&self, asc: bool) -> Result<Tensor> {
         if !self.is_contiguous() {
             return Err(crate::Error::RequiresContiguous {
@@ -275,6 +322,16 @@ impl Tensor {
             None => crate::bail!("empty last-dim in arg-sort"),
             Some(last_dim) => *last_dim,
         };
+        #[cfg(feature = "metal")]
+        if !asc && self.device().is_metal() && last_dim.next_power_of_two() > METAL_BITONIC_MAX {
+            let asc_idx = self.apply_op1_no_bwd(&ArgSort {
+                asc: true,
+                last_dim,
+            })?;
+            let rev: Vec<u32> = (0..last_dim as u32).rev().collect();
+            let rev = Tensor::from_vec(rev, last_dim, self.device())?;
+            return asc_idx.index_select(&rev, crate::D::Minus1);
+        }
         // No need for a backward pass for arg sort.
         self.apply_op1_no_bwd(&ArgSort { asc, last_dim })
     }

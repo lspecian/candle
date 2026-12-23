@@ -124,7 +124,8 @@ fn multi_block_sort(
     let mut merge_tiles = 2;
     let n_thr_per_group = usize::min(nblocks + 1, 1024);
     let partition_name = format!("partition_mbsort_{dtype_str}_uint32_bn{bn}_tn{tn}");
-    let merge_name = format!("merge_mbsort_float32_uint32_bn{bn}_tn{tn}");
+    // The merge kernel compares values, so it must be instantiated for the value dtype.
+    let merge_name = format!("merge_mbsort_{dtype_str}_uint32_bn{bn}_tn{tn}");
     while merge_tiles / 2 < nblocks {
         let (dev_vals_in, dev_vals_out) = if ping {
             (&mut dev_vals_1, &mut dev_vals_0)
@@ -209,20 +210,12 @@ fn multi_block_sort(
     } else {
         &mut dev_idxs_0
     };
-    // Copy output with appropriate strides
-    let copy_kernel = match dtype {
-        DType::U8 => crate::copy2d::U8,
-        DType::U32 => crate::copy2d::U32,
-        DType::I64 => crate::copy2d::I64,
-        DType::BF16 => crate::copy2d::BFLOAT,
-        DType::F16 => crate::copy2d::HALF,
-        DType::F32 => crate::copy2d::FLOAT,
-    };
+    // Copy the sorted indices (always u32, whatever the value dtype) to the output.
     crate::call_copy2d(
         device,
         encoder,
         kernels,
-        copy_kernel,
+        crate::copy2d::U32,
         dev_idxs_out,
         dst,
         /* d1 */ nrows,
@@ -305,6 +298,19 @@ pub fn call_mlx_arg_sort(
     };
     let n_per_block = bn * tn;
     let n_blocks = ncols.div_ceil(n_per_block);
+    // The partition kernel runs one threadgroup of `n_blocks + 1` threads per row and the merge
+    // kernel indexes the partitions with a stride of `n_blocks + 1`; both only agree while that
+    // fits a single threadgroup.
+    if n_blocks + 1 > 1024 {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "mlx_arg_sort: last dim {ncols} needs {n_blocks} blocks, at most 1023 are supported"
+        )));
+    }
+    if ncols > i32::MAX as usize {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "mlx_arg_sort: last dim {ncols} does not fit i32"
+        )));
+    }
     if n_blocks > 1 {
         multi_block_sort(
             device, ep, kernels, dtype, bn, tn, n_blocks, nrows, ncols, src, dst,
